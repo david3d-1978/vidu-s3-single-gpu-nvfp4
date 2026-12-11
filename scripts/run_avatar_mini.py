@@ -2,6 +2,7 @@
 """Run and benchmark the staged Vidu S3 Avatar Mini pipeline on logical cuda:0."""
 
 import argparse
+import concurrent.futures
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from fractions import Fraction
@@ -53,6 +54,8 @@ def add_common_arguments(p):
     captions.add_argument("--prompt", help="A single literal caption")
     captions.add_argument("--prompt-file", type=Path, help="Caption text or timeline JSON")
     p.add_argument("--resolution", type=int, choices=(384, 512, 768), default=512)
+    p.add_argument("--avatar-size", nargs=2, type=int, metavar=("WIDTH", "HEIGHT"),
+                   help="Final Refiner output size; backbone uses half resolution")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--quant-backend", choices=("int8", "fp8", "nvfp4"), default="int8",
                    help="Backbone linear format, converted from the local INT8 checkpoint")
@@ -77,6 +80,9 @@ def add_avatar_arguments(p):
     p.add_argument("--duration", type=float, default=4., help="Body seconds, in half-second increments")
     p.add_argument("--cuda-graph", action=argparse.BooleanOptionalAction, default=False,
                    help="Capture the full-cache avatar denoising loop (default: disabled)")
+    p.add_argument("--overlap-pipeline", action=argparse.BooleanOptionalAction, default=False,
+                   help="Experimental: overlap backbone, Refiner/LightVAE, and CPU spooling")
+    p.add_argument("--nanovsr", type=Path, help="Optional NanoVSR x4 checkpoint; enables folded integer 2x output")
 
 
 def add_output_arguments(p):
@@ -97,6 +103,10 @@ def resolve_common_arguments(p, args, prompt_name):
     if not -(2**63) <= args.seed < 2**64:
         p.error("--seed is outside the torch.Generator seed range")
     args.vidu_root = args.vidu_root.expanduser().resolve()
+    if getattr(args, "nanovsr", None) is not None:
+        args.nanovsr = args.nanovsr.expanduser().resolve()
+        if not getattr(args, "overlap_pipeline", False):
+            p.error("--nanovsr currently requires --overlap-pipeline")
     if args.prompt is None:
         args.prompt_file = (args.prompt_file or args.vidu_root / "assets" / prompt_name).expanduser().resolve()
     elif not args.prompt.strip():
@@ -192,7 +202,13 @@ def inputs(args):
     from imageio_ffmpeg import get_ffmpeg_exe
 
     get_ffmpeg_exe()
-    low_hw = resolve_resolution(str(args.resolution), args.image)
+    if args.avatar_size is not None:
+        width, height = args.avatar_size
+        if width % 32 or height % 32:
+            raise ValueError("--avatar-size dimensions must be multiples of 32")
+        low_hw = (height // 2, width // 2)
+    else:
+        low_hw = resolve_resolution(str(args.resolution), args.image)
     info = sf.info(args.audio)
     samples = round(args.duration * RATE)
     if round(info.frames * RATE / info.samplerate) < samples:
@@ -356,7 +372,7 @@ def encode_captions(root, prompts, device):
     return captions
 
 
-def prepare_cpu(args, data, record, *, text_device="cpu"):
+def prepare_cpu(args, data, record, *, text_device="cuda"):
     import torch
     from engine.apps.media import _build_avatar_audio, load_audio, load_avatar_reference, load_image
     from engine.audio_vae import DacAudioVAE
@@ -377,10 +393,10 @@ def prepare_cpu(args, data, record, *, text_device="cpu"):
         prompts = {i: data["timeline"][i].prompt for i in dict.fromkeys(data["schedule"])}
         data["captions"] = encode_captions(root, prompts, text_device)
     with timed(record, "audio_load_encode_release_ms"):
-        with releasing(DacAudioVAE(str(root / DAC), device="cpu", dtype="fp32")) as dac, releasing(
-            Wav2Vec2Encoder(str(root / WAV2VEC), device="cpu", dtype="bf16")
+        with releasing(DacAudioVAE(str(root / DAC), device="cuda", dtype="fp32")) as dac, releasing(
+            Wav2Vec2Encoder(str(root / WAV2VEC), device="cuda", dtype="bf16")
         ) as speech:
-            features = _build_avatar_audio(audio, args.duration, dac, speech, torch.device("cpu"))
+            features = _build_avatar_audio(audio, args.duration, dac, speech, torch.device("cuda"))
         del dac, speech
         gc.collect()
     check_shape("audio features", features, (1, 832, 8 + 25 * round(2 * args.duration)))
@@ -393,6 +409,8 @@ def make_vae(root, *, light=False, feedback=False, device=DEVICE, single_frame_c
     import torch
     from engine.video_vae.wvae.wvae_processor import WVAEProcessor
 
+    if os.getenv("VIDU_VAE_CUDNN_BENCHMARK") == "1":
+        torch.backends.cudnn.benchmark = True
     options = dict(encoder_only=not light, parallel=False, dtype="bf16")
     if single_frame_conv2d is not None:
         options["single_frame_conv2d"] = single_frame_conv2d
@@ -405,6 +423,17 @@ def make_vae(root, *, light=False, feedback=False, device=DEVICE, single_frame_c
     target = torch.device(device)
     processor.device = str(target)
     processor.model = processor._build_model(processor.dtype, target, parallel=False)
+    if light and os.getenv("VIDU_VAE_FUSE_RMS_SILU") == "1":
+        from vidu_s3_nvfp4.vae_fusion import fuse_vae_rms_silu
+        fuse_vae_rms_silu(processor.model.model)
+    if light and os.getenv("VIDU_VAE_CHANNELS_LAST") == "1":
+        decoder_modules = [processor.model.model.conv2, processor.model.model.decoder]
+        for module in decoder_modules:
+            for parameter in module.parameters():
+                if parameter.ndim == 5:
+                    parameter.data = parameter.data.contiguous(memory_format=torch.channels_last_3d)
+                elif parameter.ndim == 4:
+                    parameter.data = parameter.data.contiguous(memory_format=torch.channels_last)
     return processor
 
 
@@ -567,7 +596,8 @@ def decode_refined(args, data, low, raw, record):
     from vidu_s3_nvfp4.quant_backends import load_or_convert_refiner
 
     with timed(record, "vae_load_ms", gpu=True):
-        vae = make_vae(args.model_root, light=True, feedback=True)
+        vae = make_vae(args.model_root, light=True, feedback=True,
+                       single_frame_conv2d=os.getenv("VIDU_VAE_SINGLE_FRAME_CONV2D") == "1")
     with releasing(vae), raw.open("wb") as stream:
         model, info = load_or_convert_refiner(args.model_root / REFINER, backend=args.refiner_quant_backend,
                                               device=DEVICE, **cache_options(args))
@@ -727,6 +757,173 @@ def upstream_revision(vidu_root):
     return revision.stdout.strip() if revision.returncode == 0 else None
 
 
+def run_overlap_pipeline(args, data, report, work):
+    """Experimental overlapped streaming pipeline. Keeps the normal staged path untouched."""
+    import torch
+    from engine.transformer import ViduS3AvatarRefinerRequest
+    from vidu_s3_nvfp4.cuda_graph import enable_avatar_cuda_graph
+    from vidu_s3_nvfp4.quant_backends import load_or_convert_backbone, load_or_convert_refiner
+
+    torch.cuda.set_device(0)
+    wav, raw = work / "driving.wav", work / "frames.rgb"
+    rows, cpu_futures = [], []
+    with torch.inference_mode():
+        with stage(report, "cpu") as record:
+            prepare_cpu(args, data, record)
+            write_audio(wav, data["audio"], data["expected_frames"])
+        with stage(report, "reference_vae", gpu=True):
+            encode_references(args, data)
+        with stage(report, "overlap", gpu=True) as record:
+            backbone, backbone_info = load_or_convert_backbone(
+                args.model_root / BACKBONE, backend=args.quant_backend, device=DEVICE,
+                timesteps=args.timesteps, **cache_options(args))
+            record.update({f"backbone_{k}": v for k, v in backbone_info.items() if k.endswith("ms")})
+            graph_runner = enable_avatar_cuda_graph(backbone) if args.cuda_graph else None
+            vae = make_vae(args.model_root, light=True, feedback=True,
+                           single_frame_conv2d=os.getenv("VIDU_VAE_SINGLE_FRAME_CONV2D") == "1")
+            refiner, refiner_info = load_or_convert_refiner(
+                args.model_root / REFINER, backend=args.refiner_quant_backend, device=DEVICE, **cache_options(args))
+            record.update({f"refiner_{k}": v for k, v in refiner_info.items() if k.endswith("ms")})
+            nanovsr = None
+            if args.nanovsr is not None:
+                from vidu_s3_nvfp4.nanovsr import NanoVSR
+                with timed(record, "nanovsr_load_ms", gpu=True):
+                    nanovsr = NanoVSR(str(args.nanovsr))
+                # Prime cuDNN algorithm selection outside the overlapped region.
+                # Otherwise first-use autotuning in the output thread can invalidate
+                # the backbone CUDA graph capture running concurrently.
+                height, width = data["high_hw"]
+                with timed(record, "nanovsr_warmup_ms", gpu=True):
+                    for length in (25, 12):
+                        dummy = torch.zeros((length, 3, height, width), device=DEVICE, dtype=torch.float32)
+                        warmed = nanovsr.upscale2x(dummy)
+                        del dummy, warmed
+                    torch.cuda.synchronize(0)
+            stream_backbone = torch.cuda.Stream(device=0)
+            stream_output = torch.cuda.Stream(device=0)
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+            cpu_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            requests = list(avatar_requests(args, data, report))
+            if len(requests) < 3:
+                raise ValueError("overlap pipeline requires at least prefill plus two body chunks")
+            low = []
+            reference = data["hr_reference"]
+            pixel_stream = raw.open("wb")
+
+            def backbone_job(index):
+                def run_job():
+                    with torch.cuda.stream(stream_backbone):
+                        return backbone.infer(requests[index][1]).video_latent
+                return run_job
+
+            def spool_frames(frames, event):
+                event.synchronize()
+                if frames.dtype == torch.uint8 and frames.is_cuda:
+                    frames = frames.cpu()
+                spool(pixel_stream, frames)
+
+            def output_job(index, ref):
+                def run_job():
+                    with torch.cuda.stream(stream_output):
+                        window = torch.cat(low[:2], dim=2) if index == 0 else low[index + 1]
+                        pos = 8 + index * 25
+                        request = ViduS3AvatarRefinerRequest(
+                            video_latent=window, audio_ref=data["audio_ref"][..., pos:pos + 25],
+                            reference_latent=ref, latent_start=0 if index == 0 else 4 + (index - 1) * 3,
+                            seed=args.seed)
+                        refined = refiner.infer(request).video_latent
+                        decoded = vae.streaming_decode_chunk(refined[0])
+                        next_ref = ref
+                        if index + 1 < len(requests) - 1:
+                            next_ref = vae.encode_single_image(decoded[-1:]).transpose(1, 2)
+                        if nanovsr is not None:
+                            frames = nanovsr.upscale2x(decoded)
+                            frames = frames.clamp(-1, 1).add(1).mul(127.5).round().to(torch.uint8)
+                            frames = frames.permute(0, 2, 3, 1).contiguous()
+                            del decoded
+                        else:
+                            frames = decoded
+                        event = torch.cuda.Event()
+                        event.record(torch.cuda.current_stream())
+                        cpu_futures.append(cpu_pool.submit(spool_frames, frames, event))
+                        del refined, frames, request
+                        return next_ref
+                return run_job
+
+            def schedule_next_caption(index):
+                if graph_runner is None:
+                    return
+                current = requests[index][0]
+                for segment, future_request in requests[index + 1:]:
+                    if segment != current:
+                        graph_runner.schedule_caption(future_request.prompt)
+                        break
+
+            try:
+                for index in (0, 1):
+                    latent = backbone_job(index)()
+                    torch.cuda.synchronize(0)
+                    low.append(latent)
+                steps = len(requests) - 2
+                for step in range(steps):
+                    backbone_index = step + 2
+                    start = time.perf_counter()
+                    if nanovsr is not None and backbone_index <= 7:
+                        # The first full-cache CUDA graph capture happens around backbone
+                        # index 7. Keep output work serial until then: concurrent CUDA
+                        # calls from the output thread can invalidate stream capture.
+                        latent = backbone_job(backbone_index)()
+                        torch.cuda.synchronize(0)
+                        low.append(latent)
+                        with torch.inference_mode(False):
+                            reference = output_job(step, reference)()
+                        torch.cuda.synchronize(0)
+                    else:
+                        future_backbone = pool.submit(backbone_job(backbone_index))
+                        schedule_next_caption(backbone_index)
+                        future_output = pool.submit(output_job(step, reference))
+                        reference = future_output.result()
+                        latent = future_backbone.result()
+                        torch.cuda.synchronize(0)
+                        low.append(latent)
+                    row = {"index": step, "backbone_index": backbone_index, "window_index": step,
+                           "wall_ms": elapsed_ms(start)}
+                    rows.append(row)
+                    print(json.dumps(row), flush=True)
+                if steps < len(requests) - 1:
+                    reference = output_job(steps, reference)()
+                    torch.cuda.synchronize(0)
+                vae.streaming_decode_finish()
+                for future in cpu_futures:
+                    future.result()
+                pixel_stream.close()
+                record["chunks"] = rows
+                record["cuda_graph_stats"] = graph_runner.stats if graph_runner else {"captures": 0, "replays": 0}
+            finally:
+                pool.shutdown(wait=True)
+                cpu_pool.shutdown(wait=True)
+                if not pixel_stream.closed:
+                    pixel_stream.close()
+                refiner.release()
+                backbone.release()
+                vae.release()
+        with stage(report, "mux_full"):
+            target = args.out_dir / "avatar_mini_full.mp4"
+            output_hw = tuple(size * 2 for size in data["high_hw"]) if args.nanovsr is not None else data["high_hw"]
+            report["outputs"]["full"] = mux(raw, wav, target, output_hw, data["expected_frames"])
+
+    steady = [row for row in rows if row["backbone_index"] >= 8] or (rows[4:] if len(rows) > 4 else rows)
+    if steady:
+        timing = stats(row["wall_ms"] for row in steady)
+        report["summary"] = {
+            "overlap_steady_ms": timing,
+            "overlap_steady_selection": "Rows after warm-up/capture in the experimental overlap pipeline",
+            "overlap_fps_from_mean": 12000.0 / timing["mean"],
+            "overlap_realtime_factor": 500.0 / timing["mean"],
+            "overlap_rows": len(rows),
+        }
+
+
 def run(args, data, report, work):
     import torch
     if not torch.cuda.is_available():
@@ -800,6 +997,12 @@ def benchmark(args, data, settings, run_pipeline, *, filename="benchmark.json", 
 def main():
     args = arguments()
     configure_environment()
+    if os.getenv("VIDU_FUSE_FP8_SWIGLU") == "1":
+        from vidu_s3_nvfp4.fused_swiglu import install_fp8_swiglu_fusion
+        install_fp8_swiglu_fusion()
+    if os.getenv("VIDU_FUSE_NVFP4_SWIGLU") == "1":
+        from vidu_s3_nvfp4.fused_swiglu import install_nvfp4_swiglu_fusion
+        install_nvfp4_swiglu_fusion()
     data = preflight(args)
     settings = {"vidu_root": str(args.vidu_root), "model_root": str(args.model_root),
                 "image": str(args.image), "audio": str(args.audio),
@@ -813,7 +1016,7 @@ def main():
                 "quant_cache_dir": str(args.quant_cache_dir) if args.quant_cache_dir else None,
                 "load_quant_cache": args.load_quant_cache, "save_quant_cache": args.save_quant_cache,
                 "timesteps": list(args.timesteps or DEFAULT_AVATAR_TIMESTEPS)}
-    benchmark(args, data, settings, run, initial={
+    benchmark(args, data, settings, run_overlap_pipeline if args.overlap_pipeline else run, initial={
         "backbone_convert_ms": 0.0 if args.quant_backend == "int8" else None,
         "backbone_conversion_peak_vram": None, "backbone_steady_peak_vram": None,
         "cuda_graph_stats": {"captures": 0, "replays": 0},
