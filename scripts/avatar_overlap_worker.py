@@ -20,6 +20,7 @@ from pathlib import Path
 import queue
 import sys
 import tempfile
+import threading
 import time
 import wave
 
@@ -175,6 +176,11 @@ class OverlapWorker:
         }
 
     def render(self, request):
+        import torch
+        with torch.inference_mode():
+            return self._render_impl(request)
+
+    def _render_impl(self, request):
         duration = float(request.get("duration", 1.0))
         audio = request.get("audio")
         if audio:
@@ -244,21 +250,33 @@ class OverlapWorker:
                     return next_ref
             return run_job
 
-        def drain_frames(block=False):
+        writer_stop = threading.Event()
+        writer_errors = []
+
+        def writer_loop():
             nonlocal first_window
             while True:
                 try:
-                    arr = frame_q.get(block=block)
+                    arr = frame_q.get(timeout=0.1)
                 except queue.Empty:
+                    if writer_stop.is_set():
+                        return
+                    continue
+                try:
+                    count, height, width = arr.shape[:3]
+                    payload = arr.tobytes()
+                    send({"event": "frames", "count": count, "rgb_bytes": len(payload), "pcm_bytes": 0,
+                          "height": height, "width": width})
+                    sys.stdout.buffer.write(payload)
+                    sys.stdout.buffer.flush()
+                    if first_window is None:
+                        first_window = time.perf_counter() - started
+                except BaseException as exc:
+                    writer_errors.append(exc)
                     return
-                count, height, width = arr.shape[:3]
-                payload = arr.tobytes()
-                send({"event": "frames", "count": count, "rgb_bytes": len(payload), "pcm_bytes": 0,
-                      "height": height, "width": width})
-                sys.stdout.buffer.write(payload)
-                sys.stdout.buffer.flush()
-                if first_window is None:
-                    first_window = time.perf_counter() - started
+
+        writer_thread = threading.Thread(target=writer_loop, name="avatar-frame-writer", daemon=True)
+        writer_thread.start()
 
         try:
             for index in (0, 1):
@@ -285,23 +303,26 @@ class OverlapWorker:
                     torch.cuda.synchronize(0)
                     low.append(latent)
                 rows.append((time.perf_counter() - row_start) * 1000)
-                drain_frames()
             if steps < len(requests) - 1:
                 reference = output_job(steps, reference)()
                 torch.cuda.synchronize(0)
             self.vae.streaming_decode_finish()
             for future in cpu_futures:
                 future.result()
-            while not frame_q.empty():
-                drain_frames()
-            drain_frames()
+            writer_stop.set()
+            writer_thread.join()
+            if writer_errors:
+                raise RuntimeError(f"frame writer failed: {writer_errors[0]}")
             return {"frames": data["expected_frames"], "seconds": time.perf_counter() - started,
                     "first_window_seconds": first_window or 0.0,
                     "steady_ms": sum(rows[6:]) / len(rows[6:]) if len(rows) > 6 else None,
                     "cuda_graph": self.graph_runner.stats if self.graph_runner else None}
         finally:
+            writer_stop.set()
             pool.shutdown(wait=True)
             cpu_pool.shutdown(wait=True)
+            if writer_thread.is_alive():
+                writer_thread.join(timeout=5)
             try:
                 self.vae.streaming_decode_finish()
             except Exception:
