@@ -287,8 +287,8 @@ class OverlapWorker:
             for step in range(steps):
                 backbone_index = step + 2
                 row_start = time.perf_counter()
-                if backbone_index <= 7:
-                    # Keep output serial until the first full-cache backbone capture exists.
+                if os.getenv("VIDU_OVERLAP_SERIAL_CAPTURE") == "1" and backbone_index <= 7:
+                    # Keep output serial only when debugging capture/thread interactions.
                     latent = backbone_job(backbone_index)()
                     torch.cuda.synchronize(0)
                     low.append(latent)
