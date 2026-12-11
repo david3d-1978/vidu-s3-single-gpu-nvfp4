@@ -104,7 +104,7 @@ class AvatarCudaGraphRunner:
     @torch.autocast("cuda", enabled=False)
     def infer(self, request):
         model = self.model
-        if request.mode == "prefill":
+        if request.mode == "prefill" and os.getenv("VIDU_GRAPH_REUSE_ACROSS_PREFILL") != "1":
             self.clear()
         if (request.mode != "decode" or model.cp_group is not None or model.device.type != "cuda"
                 or len(model.cache) != model.sink_chunks + model.window_chunks
