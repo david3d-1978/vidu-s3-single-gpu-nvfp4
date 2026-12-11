@@ -40,6 +40,7 @@ class AvatarCudaGraphRunner:
         self._caption_pending = set()
         self._caption_precomputed = {}
         self._caption_stream = None
+        self._external_history_layout = None
 
     def _caption_chain(self, caption):
         from engine.transformer.modules.attention import sage_attention
@@ -92,6 +93,7 @@ class AvatarCudaGraphRunner:
         if self.last_stream is not None:
             self.last_stream.synchronize()  # Retire all reads and output clones before freeing the pool.
         self.entry = self.last_stream = None
+        self._external_history_layout = None
 
     def release(self):
         self.clear()
@@ -293,8 +295,9 @@ class AvatarCudaGraphRunner:
 
         def copy_external_history():
             for i, block in enumerate(self.model.vidu_blocks):
+                layout = None if self._external_history_layout is None else self._external_history_layout[i]
                 block.self_attention.copy_packed_history(
-                    [part.video[i] for part in cache], history_rope,
+                    [part.video[i] for part in cache], history_rope, layout=layout,
                 )
 
         with torch.cuda.device(noise.device):
@@ -324,7 +327,8 @@ class AvatarCudaGraphRunner:
                 # The first layout needs a full prime for lazy kernel/library initialization.
                 # Later prompt-length layouts usually reuse the same kernels and workspaces;
                 # optionally skip that extra denoise pass because it dominates recapture cost.
-                skip_reprime = os.getenv("VIDU_GRAPH_SKIP_REPRIME") == "1" and self.stats["captures"] > 0
+                skip_reprime = (os.getenv("VIDU_GRAPH_SKIP_REPRIME") == "1"
+                                and self.stats["captures"] > 0 and not use_external_history)
                 if not skip_reprime:
                     if use_external_history:
                         from engine.transformer.modules.dense import set_external_history_copy
@@ -354,6 +358,13 @@ class AvatarCudaGraphRunner:
                         video, current = self._denoise(*args)
                 self.entry = _Entry(key, graph, [static[pos] for pos in input_positions],
                                     input_positions, video, current)
+                if use_external_history:
+                    self._external_history_layout = []
+                    for block in self.model.vidu_blocks:
+                        packed = getattr(block.self_attention, "_packed_static_kv", None)
+                        self._external_history_layout.append(
+                            None if packed is None else (packed.get("reference_tokens", 0), packed.get("history_tokens"))
+                        )
                 self.stats["captures"] += 1
             else:
                 for position, dst in zip(self.entry.input_positions, self.entry.inputs, strict=True):
