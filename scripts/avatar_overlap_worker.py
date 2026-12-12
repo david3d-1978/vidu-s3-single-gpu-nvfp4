@@ -194,7 +194,9 @@ class OverlapWorker:
         from engine.transformer import ViduS3AvatarRefinerRequest
         from engine.apps.media import frames_from_video
 
+        prep_start = time.perf_counter()
         data = self._prepare_request(audio_path, duration)
+        prep_ms = (time.perf_counter() - prep_start) * 1000
         call_args = copy.copy(self.args)
         call_args.duration = duration
         report = {}
@@ -279,10 +281,12 @@ class OverlapWorker:
         writer_thread.start()
 
         try:
+            prologue_start = time.perf_counter()
             for index in (0, 1):
                 latent = backbone_job(index)()
                 torch.cuda.synchronize(0)
                 low.append(latent)
+            prologue_ms = (time.perf_counter() - prologue_start) * 1000
             steps = len(requests) - 2
             for step in range(steps):
                 backbone_index = step + 2
@@ -304,19 +308,34 @@ class OverlapWorker:
                     torch.cuda.synchronize(0)
                     low.append(latent)
                 rows.append((time.perf_counter() - row_start) * 1000)
+            epilogue_start = time.perf_counter()
             if steps < len(requests) - 1:
                 reference = output_job(steps, reference)()
                 torch.cuda.synchronize(0)
+            final_output_ms = (time.perf_counter() - epilogue_start) * 1000
+            finish_start = time.perf_counter()
             self.vae.streaming_decode_finish()
+            vae_finish_ms = (time.perf_counter() - finish_start) * 1000
+            cpu_start = time.perf_counter()
             for future in cpu_futures:
                 future.result()
+            cpu_wait_ms = (time.perf_counter() - cpu_start) * 1000
+            writer_start = time.perf_counter()
             writer_stop.set()
             writer_thread.join()
+            writer_wait_ms = (time.perf_counter() - writer_start) * 1000
             if writer_errors:
                 raise RuntimeError(f"frame writer failed: {writer_errors[0]}")
             return {"frames": data["expected_frames"], "seconds": time.perf_counter() - started,
                     "first_window_seconds": first_window or 0.0,
                     "steady_ms": sum(rows[6:]) / len(rows[6:]) if len(rows) > 6 else None,
+                    "phases": {
+                        "prep_ms": prep_ms, "prologue_ms": prologue_ms,
+                        "rows_first6_ms": sum(rows[:6]), "rows_rest_ms": sum(rows[6:]),
+                        "rows_count": len(rows), "final_output_ms": final_output_ms,
+                        "vae_finish_ms": vae_finish_ms, "cpu_wait_ms": cpu_wait_ms,
+                        "writer_wait_ms": writer_wait_ms,
+                    },
                     "cuda_graph": self.graph_runner.stats if self.graph_runner else None}
         finally:
             writer_stop.set()
