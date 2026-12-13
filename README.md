@@ -7,18 +7,6 @@
 >
 > With gratitude to [locraftapp/locavatar](https://github.com/locraftapp/locavatar) — the real-time local-avatar overlap-pipeline design in this project draws on their pioneering work.
 
-# Run Vidu S3 Avatar & Editing Mini on a Single RTX 5090
-
-Replace the upstream multi-GPU requirement with **one 32 GB RTX 5090**. Run **Vidu S3 Avatar Mini** or **Editing Mini** (including their official Refiners) in a single Python process with no `torchrun` or NCCL dependency — reaching **real-time Avatar streaming** (`384` + 2× SR, ~`358 ms` < 500 ms) and **`44.92 fps` Editing Mini** (`384`) on one card. All runners build the upstream WVAE on the selected GPU with `parallel=False`. [Upstream Vidu-S3](https://github.com/shengshu-ai/Vidu-S3) · [WVAE issue draft](docs/UPSTREAM_WVAE_ISSUE.md)
-
-**Code only · MIT.** Download weights directly from their publishers. The Vidu territorial and commercial terms and Google's Gemma terms apply to the respective models. Generated MP4s and comparison grids retain the upstream watermark. [Code license](LICENSE) · [Model terms below](#license-and-model-terms)
-
-- **Native NVFP4 on Blackwell SM120.** PyTorch `torch.nn.functional.scaled_mm` consumes packed E2M1 weights and activations. A fused Triton activation kernel packs nibbles with inline PTX `cvt.rn.satfinite.e2m1x2.f32` and writes E4M3 block scales in `SWIZZLE_32_4_4` order. Rowwise FP8 is selectable independently for either model. [PyTorch scaled_mm](https://docs.pytorch.org/docs/2.11/generated/torch.nn.functional.scaled_mm.html)
-- **Single-GPU coverage for both Avatar Mini & Editing Mini.** On one RTX 5090, NVFP4 cuts Avatar Mini `res=512` VRAM by **5.76 GiB** (Refiner **−4.38 GiB**) and p95 latency by **2.28×**, and brings Editing Mini to **`20.65 fps`** @ 512 / **`44.92 fps`** @ 384 (24–25% faster, **−3.57 GiB / −2.20 GiB** VRAM).
-- **No additional quantized weight download.** Convert the published grouped INT8 weights once. A pickle-free safetensors cache and JSON sidecar restore converted models directly on the target GPU (`9.7 GiB` Avatar Mini, `5.2 GiB` Avatar Refiner, `7.2 GiB` Editing Mini, `2.7 GiB` Editing Refiner) with warm loads in **`0.7–2.5 s`** and `convert_ms = 0`.
-- **Encoder-only T5Gemma.** The downloader reads the official weight index, keeps shards containing encoder tensors and skips five decoder-only shards, saving **20.66 GiB**. Every file is verified against its published checksum before use.
-- **Optional 2-GPU upgrade for real-time Official Refiner.** Need both official Refiner quality and sustained 24 fps? Instead of the upstream 4–8 GPU setup, an optional 2-GPU pipeline (`run_avatar_2gpu_pipeline.py`) overlaps Avatar Mini (GPU 0) and Official Refiner + compiled LightVAE (GPU 1) at **`25.96 fps`** (`p95 = 477.1 ms ≤ 500 ms`).
-
 ## Windows support (native, experimental)
 
 The same single-GPU pipeline also runs **natively on Windows 10/11** — no WSL required. Validated on an RTX 5090 with steady-state parity to Linux (~260–285 ms per 500 ms chunk at 384×640, overlap pipeline, NVFP4 both models).
@@ -50,6 +38,18 @@ Notes and caveats:
 - Windows support is experimental: the consolidated benchmark table is Linux-measured. Advisory file-locking of cache directories degrades to a no-op on Windows (single-process use is safe).
 - `flash_attn` fallback attention paths (non-quantized) are unavailable on Windows; the NVFP4/INT8 sage-attention path is unaffected.
 - CUDA graph capture is native-driver-grade on Windows; in our testing it is *more* reliable than WSL2, where multi-graph capture intermittently crashes inside the paravirtualized GPU layer.
+
+# Run Vidu S3 Avatar & Editing Mini on a Single RTX 5090
+
+Replace the upstream multi-GPU requirement with **one 32 GB RTX 5090**. Run **Vidu S3 Avatar Mini** or **Editing Mini** (including their official Refiners) in a single Python process with no `torchrun` or NCCL dependency — reaching **real-time Avatar streaming** (`384` + 2× SR, ~`358 ms` < 500 ms) and **`44.92 fps` Editing Mini** (`384`) on one card. All runners build the upstream WVAE on the selected GPU with `parallel=False`. [Upstream Vidu-S3](https://github.com/shengshu-ai/Vidu-S3) · [WVAE issue draft](docs/UPSTREAM_WVAE_ISSUE.md)
+
+**Code only · MIT.** Download weights directly from their publishers. The Vidu territorial and commercial terms and Google's Gemma terms apply to the respective models. Generated MP4s and comparison grids retain the upstream watermark. [Code license](LICENSE) · [Model terms below](#license-and-model-terms)
+
+- **Native NVFP4 on Blackwell SM120.** PyTorch `torch.nn.functional.scaled_mm` consumes packed E2M1 weights and activations. A fused Triton activation kernel packs nibbles with inline PTX `cvt.rn.satfinite.e2m1x2.f32` and writes E4M3 block scales in `SWIZZLE_32_4_4` order. Rowwise FP8 is selectable independently for either model. [PyTorch scaled_mm](https://docs.pytorch.org/docs/2.11/generated/torch.nn.functional.scaled_mm.html)
+- **Single-GPU coverage for both Avatar Mini & Editing Mini.** On one RTX 5090, NVFP4 cuts Avatar Mini `res=512` VRAM by **5.76 GiB** (Refiner **−4.38 GiB**) and p95 latency by **2.28×**, and brings Editing Mini to **`20.65 fps`** @ 512 / **`44.92 fps`** @ 384 (24–25% faster, **−3.57 GiB / −2.20 GiB** VRAM).
+- **No additional quantized weight download.** Convert the published grouped INT8 weights once. A pickle-free safetensors cache and JSON sidecar restore converted models directly on the target GPU (`9.7 GiB` Avatar Mini, `5.2 GiB` Avatar Refiner, `7.2 GiB` Editing Mini, `2.7 GiB` Editing Refiner) with warm loads in **`0.7–2.5 s`** and `convert_ms = 0`.
+- **Encoder-only T5Gemma.** The downloader reads the official weight index, keeps shards containing encoder tensors and skips five decoder-only shards, saving **20.66 GiB**. Every file is verified against its published checksum before use.
+- **Optional 2-GPU upgrade for real-time Official Refiner.** Need both official Refiner quality and sustained 24 fps? Instead of the upstream 4–8 GPU setup, an optional 2-GPU pipeline (`run_avatar_2gpu_pipeline.py`) overlaps Avatar Mini (GPU 0) and Official Refiner + compiled LightVAE (GPU 1) at **`25.96 fps`** (`p95 = 477.1 ms ≤ 500 ms`).
 
 ## Quick start (Single RTX 5090)
 
