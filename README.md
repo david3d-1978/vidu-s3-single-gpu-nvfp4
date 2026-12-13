@@ -1,5 +1,10 @@
 [English](README.md) | [中文](README_ZH.md)
 
+> **This fork adds** (on top of [microbluey/vidu-s3-single-gpu-nvfp4](https://github.com/microbluey/vidu-s3-single-gpu-nvfp4)):
+> - **Native Windows support** — full-performance inference without WSL, validated at speed parity with Linux on the same RTX 5090 (~1.9× real-time at 384×640)
+> - **Zero-invasion portability layer** — not a single upstream Vidu-S3 engine file needs modification
+> - **Experimental multi-graph CUDA capture** for pipeline-bubble reduction (env-gated, off by default)
+
 # Run Vidu S3 Avatar & Editing Mini on a Single RTX 5090
 
 Replace the upstream multi-GPU requirement with **one 32 GB RTX 5090**. Run **Vidu S3 Avatar Mini** or **Editing Mini** (including their official Refiners) in a single Python process with no `torchrun` or NCCL dependency — reaching **real-time Avatar streaming** (`384` + 2× SR, ~`358 ms` < 500 ms) and **`44.92 fps` Editing Mini** (`384`) on one card. All runners build the upstream WVAE on the selected GPU with `parallel=False`. [Upstream Vidu-S3](https://github.com/shengshu-ai/Vidu-S3) · [WVAE issue draft](docs/UPSTREAM_WVAE_ISSUE.md)
@@ -11,6 +16,37 @@ Replace the upstream multi-GPU requirement with **one 32 GB RTX 5090**. Run **Vi
 - **No additional quantized weight download.** Convert the published grouped INT8 weights once. A pickle-free safetensors cache and JSON sidecar restore converted models directly on the target GPU (`9.7 GiB` Avatar Mini, `5.2 GiB` Avatar Refiner, `7.2 GiB` Editing Mini, `2.7 GiB` Editing Refiner) with warm loads in **`0.7–2.5 s`** and `convert_ms = 0`.
 - **Encoder-only T5Gemma.** The downloader reads the official weight index, keeps shards containing encoder tensors and skips five decoder-only shards, saving **20.66 GiB**. Every file is verified against its published checksum before use.
 - **Optional 2-GPU upgrade for real-time Official Refiner.** Need both official Refiner quality and sustained 24 fps? Instead of the upstream 4–8 GPU setup, an optional 2-GPU pipeline (`run_avatar_2gpu_pipeline.py`) overlaps Avatar Mini (GPU 0) and Official Refiner + compiled LightVAE (GPU 1) at **`25.96 fps`** (`p95 = 477.1 ms ≤ 500 ms`).
+
+## Windows support (native, experimental)
+
+The same single-GPU pipeline also runs **natively on Windows 10/11** — no WSL required. Validated on an RTX 5090 with steady-state parity to Linux (~260–285 ms per 500 ms chunk at 384×640, overlap pipeline, NVFP4 both models).
+
+1. **Install Miniconda** for Windows, then run the setup script from PowerShell:
+
+   ```powershell
+   powershell -File scripts/setup_env.ps1   # creates conda env "py314"
+   ```
+
+   The script installs CPython 3.14, PyTorch `2.11.0+cu130` (official Windows wheel), [`triton-windows`](https://github.com/triton-lang/triton-windows) `3.7.1.post27`, the [SageAttention Windows wheel](https://github.com/woct0rdho/SageAttention/releases) by woct0rdho, and this package in editable mode.
+
+2. **Set up the Vidu-S3 checkout and weights** the same way as on Linux (clone the upstream repository and download the models with `scripts/download_avatar_mini.py`, or point `--model-root` at an existing model directory).
+
+3. **Run** `scripts/run_avatar_mini.py` with the same flags as Linux. `flash_attn` is not required: this package registers a stub module at import time because the upstream engine imports it unconditionally while the quantized sage-attention path never calls it. No upstream engine file is modified.
+
+### Windows vs Linux benchmark (same RTX 5090, 384×640, overlap pipeline, NVFP4)
+
+| Platform | Steady-state per-chunk wall time (500 ms of video) | Real-time factor |
+|---|---|---|
+| Linux (WSL2) | 261–285 ms | ~1.75–1.83× |
+| **Windows native** | **259–281 ms** | **~1.8–1.9×** |
+
+Native Windows matches Linux steady-state performance — with the bonus that CUDA graph capture is more reliable outside the WSL2 paravirtualized GPU layer.
+
+Notes and caveats:
+
+- Windows support is experimental: the consolidated benchmark table is Linux-measured. Advisory file-locking of cache directories degrades to a no-op on Windows (single-process use is safe).
+- `flash_attn` fallback attention paths (non-quantized) are unavailable on Windows; the NVFP4/INT8 sage-attention path is unaffected.
+- CUDA graph capture is native-driver-grade on Windows; in our testing it is *more* reliable than WSL2, where multi-graph capture intermittently crashes inside the paravirtualized GPU layer.
 
 ## Quick start (Single RTX 5090)
 
@@ -46,28 +82,6 @@ Run these four steps from this repository on Linux x86-64 with an RTX 5090, a CU
      --quant-backend nvfp4 --skip-refiner --quant-cache-dir "$CACHE" \
      --out-dir "$VIDU_S3_ROOT/outputs/warm"
    ```
-
-## Windows support (native, experimental)
-
-The same single-GPU pipeline also runs **natively on Windows 10/11** — no WSL required. Validated on an RTX 5090 with steady-state parity to Linux (~260–285 ms per 500 ms chunk at 384×640, overlap pipeline, NVFP4 both models).
-
-1. **Install Miniconda** for Windows, then run the setup script from PowerShell:
-
-   ```powershell
-   powershell -File scripts/setup_env.ps1   # creates conda env "py314"
-   ```
-
-   The script installs CPython 3.14, PyTorch `2.11.0+cu130` (official Windows wheel), [`triton-windows`](https://github.com/triton-lang/triton-windows) `3.7.1.post27`, the [SageAttention Windows wheel](https://github.com/woct0rdho/SageAttention/releases) by woct0rdho, and this package in editable mode.
-
-2. **Set up the Vidu-S3 checkout and weights** the same way as on Linux (clone the upstream repository and download the models with `scripts/download_avatar_mini.py`, or point `--model-root` at an existing model directory).
-
-3. **Run** `scripts/run_avatar_mini.py` with the same flags as Linux. `flash_attn` is not required: this package registers a stub module at import time because the upstream engine imports it unconditionally while the quantized sage-attention path never calls it. No upstream engine file is modified.
-
-Notes and caveats:
-
-- Windows support is experimental: the consolidated benchmark table is Linux-measured. Advisory file-locking of cache directories degrades to a no-op on Windows (single-process use is safe).
-- `flash_attn` fallback attention paths (non-quantized) are unavailable on Windows; the NVFP4/INT8 sage-attention path is unaffected.
-- CUDA graph capture is native-driver-grade on Windows; in our testing it is *more* reliable than WSL2, where multi-graph capture intermittently crashes inside the paravirtualized GPU layer.
 
 ## Acknowledgements
 
