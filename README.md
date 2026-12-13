@@ -4,6 +4,8 @@
 > - **Native Windows support** — full-performance inference without WSL, validated at speed parity with Linux on the same RTX 5090 (~1.9× real-time at 384×640)
 > - **Zero-invasion portability layer** — not a single upstream Vidu-S3 engine file needs modification
 > - **Experimental multi-graph CUDA capture** for pipeline-bubble reduction (env-gated, off by default)
+>
+> With gratitude to [locraftapp/locavatar](https://github.com/locraftapp/locavatar) — the real-time local-avatar overlap-pipeline design in this project draws on their pioneering work.
 
 # Run Vidu S3 Avatar & Editing Mini on a Single RTX 5090
 
@@ -87,6 +89,7 @@ Run these four steps from this repository on Linux x86-64 with an RTX 5090, a CU
 
 This project builds on top of excellent work by others:
 
+- [locavatar](https://github.com/locraftapp/locavatar) by locraftapp — real-time local AI avatars powered by Vidu S3. Their overlap-pipeline approach to streaming avatar generation inspired key parts of this project. Thank you!
 - [Vidu-S3](https://github.com/shengshu-ai/Vidu-S3) by Shengshu Technology — the upstream model, engine and examples. Powered by Vidu S3. The Vidu S3 Community Model License applies to the upstream materials and model weights; download them from their official publishers.
 - [SageAttention](https://github.com/thu-ml/SageAttention) — quantized attention kernels; Windows wheels by [woct0rdho](https://github.com/woct0rdho/SageAttention).
 - [triton-windows](https://github.com/triton-lang/triton-windows) — Triton JIT on native Windows.
