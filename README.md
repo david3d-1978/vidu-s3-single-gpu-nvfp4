@@ -47,6 +47,38 @@ Run these four steps from this repository on Linux x86-64 with an RTX 5090, a CU
      --out-dir "$VIDU_S3_ROOT/outputs/warm"
    ```
 
+## Windows support (native, experimental)
+
+The same single-GPU pipeline also runs **natively on Windows 10/11** — no WSL required. Validated on an RTX 5090 with steady-state parity to Linux (~260–285 ms per 500 ms chunk at 384×640, overlap pipeline, NVFP4 both models).
+
+1. **Install Miniconda** for Windows, then run the setup script from PowerShell:
+
+   ```powershell
+   powershell -File scripts/setup_env.ps1   # creates conda env "py314"
+   ```
+
+   The script installs CPython 3.14, PyTorch `2.11.0+cu130` (official Windows wheel), [`triton-windows`](https://github.com/triton-lang/triton-windows) `3.7.1.post27`, the [SageAttention Windows wheel](https://github.com/woct0rdho/SageAttention/releases) by woct0rdho, and this package in editable mode.
+
+2. **Set up the Vidu-S3 checkout and weights** the same way as on Linux (clone the upstream repository and download the models with `scripts/download_avatar_mini.py`, or point `--model-root` at an existing model directory).
+
+3. **Run** `scripts/run_avatar_mini.py` with the same flags as Linux. `flash_attn` is not required: this package registers a stub module at import time because the upstream engine imports it unconditionally while the quantized sage-attention path never calls it. No upstream engine file is modified.
+
+Notes and caveats:
+
+- Windows support is experimental: the consolidated benchmark table is Linux-measured. Advisory file-locking of cache directories degrades to a no-op on Windows (single-process use is safe).
+- `flash_attn` fallback attention paths (non-quantized) are unavailable on Windows; the NVFP4/INT8 sage-attention path is unaffected.
+- CUDA graph capture is native-driver-grade on Windows; in our testing it is *more* reliable than WSL2, where multi-graph capture intermittently crashes inside the paravirtualized GPU layer.
+
+## Acknowledgements
+
+This project builds on top of excellent work by others:
+
+- [Vidu-S3](https://github.com/shengshu-ai/Vidu-S3) by Shengshu Technology — the upstream model, engine and examples. Powered by Vidu S3. The Vidu S3 Community Model License applies to the upstream materials and model weights; download them from their official publishers.
+- [SageAttention](https://github.com/thu-ml/SageAttention) — quantized attention kernels; Windows wheels by [woct0rdho](https://github.com/woct0rdho/SageAttention).
+- [triton-windows](https://github.com/triton-lang/triton-windows) — Triton JIT on native Windows.
+- [FlashAttention](https://github.com/Dao-AILab/flash-attention) — optional attention fallback (Linux).
+- PyTorch cu130 scaled_mm block-scaled GEMM kernels (SM120 CUTLASS).
+
 ## Single RTX 5090 Benchmarks
 
 All runs use the upstream bundled examples on **one NVIDIA GeForce RTX 5090 (32 GB)** with PyTorch `2.11.0+cu130`, seed `0`, and upstream revision `8bbc0e7fa769`.
