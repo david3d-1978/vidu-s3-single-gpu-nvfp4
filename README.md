@@ -37,12 +37,13 @@ The same single-GPU pipeline also runs **natively on Windows 10/11** — no WSL 
 
 ### Windows vs Linux benchmark (same RTX 5090, 384×640, overlap pipeline, NVFP4)
 
-| Platform | Steady-state per-chunk wall time (500 ms of video) | Real-time factor |
+| Configuration | Steady-state per-chunk wall time (500 ms of video) | Real-time factor |
 |---|---|---|
-| Linux (WSL2) | 261–285 ms | ~1.75–1.83× |
-| **Windows native** | **259–281 ms** | **~1.8–1.9×** |
+| Upstream microbluey baseline (published, 384 + 2× SR) | ~358 ms (p50 compute) | ~1.4× |
+| **This fork**, Linux (WSL2) | 261–285 ms | ~1.75–1.83× |
+| **This fork**, Windows native | **259–281 ms** | **~1.8–1.9×** |
 
-Native Windows matches Linux steady-state performance — with the bonus that CUDA graph capture is more reliable outside the WSL2 paravirtualized GPU layer.
+The speedup over the upstream baseline comes from this fork's locavatar-inspired overlap pipeline and VAE/runtime optimizations. Crucially, **native Windows matches Linux steady-state performance** — with the bonus that CUDA graph capture is more reliable outside the WSL2 paravirtualized GPU layer.
 
 Notes and caveats:
 
