@@ -1,9 +1,10 @@
 """Local checkpoint layout shared by the downloader and the offline runner."""
 
 from contextlib import contextmanager
-import fcntl
 import json
 import os
+
+from ._flock_compat import flock
 from pathlib import Path
 import re
 import tempfile
@@ -28,9 +29,13 @@ ENCODER_KEY = re.compile(r"^(model\.)?encoder\.")
 @contextmanager
 def locked_root(root):
     root.mkdir(parents=True, exist_ok=True)
-    fd = os.open(root, os.O_RDONLY)
+    # Windows cannot open a directory handle with os.open; lock a file inside instead.
+    if os.name == "nt":
+        fd = os.open(root / ".lock", os.O_RDONLY | os.O_CREAT)
+    else:
+        fd = os.open(root, os.O_RDONLY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        flock(fd, True)
         yield
     finally:
         os.close(fd)

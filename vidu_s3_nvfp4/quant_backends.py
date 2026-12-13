@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+
+from ._flock_compat import flock
 from contextlib import ExitStack, contextmanager
-import fcntl
 import gc
 import hashlib
 import importlib
@@ -401,7 +402,7 @@ def _cache_lock(weights_path, *, write):
         yield
         return
     with stream:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        flock(stream.fileno(), write)
         yield
 
 
