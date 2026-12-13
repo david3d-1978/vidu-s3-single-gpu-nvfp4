@@ -224,6 +224,8 @@ class OverlapWorker:
             return run_job
 
         def convert_frames(frames, event):
+            if self.graph_runner is not None:
+                self.graph_runner.capture_gate.wait()  # Pause while a CUDA graph capture is active.
             event.synchronize()
             if frames.dtype == torch.uint8:
                 arr = frames.cpu().numpy()
@@ -233,6 +235,8 @@ class OverlapWorker:
 
         def output_job(index, ref):
             def run_job():
+                if self.graph_runner is not None:
+                    self.graph_runner.capture_gate.wait()  # Pause while a CUDA graph capture is active.
                 with torch.cuda.stream(stream_output):
                     window = torch.cat(low[:2], dim=2) if index == 0 else low[index + 1]
                     pos = 8 + index * 25
@@ -288,18 +292,24 @@ class OverlapWorker:
                 low.append(latent)
             prologue_ms = (time.perf_counter() - prologue_start) * 1000
             steps = len(requests) - 2
+            quiesced = getattr(self, "_quiesce_capture", True)
             for step in range(steps):
                 backbone_index = step + 2
                 row_start = time.perf_counter()
-                if step == 0 or (os.getenv("VIDU_OVERLAP_SERIAL_CAPTURE") == "1" and backbone_index <= 7):
-                    # Prioritize the first output window so playback can start promptly;
-                    # later chunks use the overlap path for throughput.
+                if quiesced:
+                    # First render captures one CUDA graph per cache length. Capture is
+                    # incompatible with ANY concurrent CUDA activity in the process, and
+                    # the conversion futures enqueue their D2H copies only when they run,
+                    # so a plain synchronize is not enough: drain every outstanding
+                    # conversion future before the next backbone chunk starts.
                     latent = backbone_job(backbone_index)()
                     torch.cuda.synchronize(0)
                     low.append(latent)
                     with torch.inference_mode(False):
                         reference = output_job(step, reference)()
                     torch.cuda.synchronize(0)
+                    for future in cpu_futures:
+                        future.result()
                 else:
                     future_backbone = pool.submit(backbone_job(backbone_index))
                     future_output = pool.submit(output_job(step, reference))
@@ -326,6 +336,7 @@ class OverlapWorker:
             writer_wait_ms = (time.perf_counter() - writer_start) * 1000
             if writer_errors:
                 raise RuntimeError(f"frame writer failed: {writer_errors[0]}")
+            self._quiesce_capture = False  # All per-length graphs captured; overlap is safe now.
             return {"frames": data["expected_frames"], "seconds": time.perf_counter() - started,
                     "first_window_seconds": first_window or 0.0,
                     "steady_ms": sum(rows[6:]) / len(rows[6:]) if len(rows) > 6 else None,

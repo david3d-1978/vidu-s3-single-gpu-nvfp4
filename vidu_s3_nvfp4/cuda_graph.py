@@ -32,6 +32,9 @@ class AvatarCudaGraphRunner:
         self.original_infer = WeakMethod(model.infer)
         self.original_release = WeakMethod(model.release)
         self.entry: _Entry | None = None
+        self.entries: dict = {}
+        self._graph_pool = None
+        self._external_history_layouts: dict = {}
         self.last_stream: torch.cuda.Stream | None = None
         self.stats = {"captures": 0, "replays": 0, "caption_cache_hits": 0, "caption_cache_misses": 0,
                       "reference_cache_hits": 0, "reference_cache_misses": 0, "caption_precompute_hits": 0}
@@ -41,6 +44,8 @@ class AvatarCudaGraphRunner:
         self._caption_precomputed = {}
         self._caption_stream = None
         self._external_history_layout = None
+        self.capture_gate = threading.Event()
+        self.capture_gate.set()  # Open: output-side CUDA work may proceed.
 
     def _caption_chain(self, caption):
         from engine.transformer.modules.attention import sage_attention
@@ -93,7 +98,10 @@ class AvatarCudaGraphRunner:
         if self.last_stream is not None:
             self.last_stream.synchronize()  # Retire all reads and output clones before freeing the pool.
         self.entry = self.last_stream = None
+        self.entries = {}
+        self._graph_pool = None
         self._external_history_layout = None
+        self._external_history_layouts = {}
 
     def release(self):
         self.clear()
@@ -108,8 +116,14 @@ class AvatarCudaGraphRunner:
         model = self.model
         if request.mode == "prefill" and os.getenv("VIDU_GRAPH_REUSE_ACROSS_PREFILL") != "1":
             self.clear()
+        # Full-cache decode always uses the graph path (unchanged stable behavior).
+        # Partial-cache (fill-stage) decode only enters the multi-graph path when
+        # VIDU_GRAPH_FILL=1 opts in; otherwise it stays eager exactly as before.
+        full = len(model.cache) == model.sink_chunks + model.window_chunks
+        fill_ok = (os.getenv("VIDU_GRAPH_FILL") == "1"
+                   and 2 <= len(model.cache) < model.sink_chunks + model.window_chunks)
         if (request.mode != "decode" or model.cp_group is not None or model.device.type != "cuda"
-                or len(model.cache) != model.sink_chunks + model.window_chunks
+                or not (full or fill_ok)
                 or (model.sink_clean and model.chunk_index < model.sink_chunks)):
             return self.original_infer()(request)
         return self._steady_decode(request)
@@ -294,21 +308,35 @@ class AvatarCudaGraphRunner:
             cache_tensor_ids = {id(t) for t in cache_leaves if isinstance(t, Tensor)}
 
         def copy_external_history():
+            layouts = self._external_history_layouts.get(len(cache))
             for i, block in enumerate(self.model.vidu_blocks):
-                layout = None if self._external_history_layout is None else self._external_history_layout[i]
+                layout = None if layouts is None else layouts[i]
                 block.self_attention.copy_packed_history(
                     [part.video[i] for part in cache], history_rope, layout=layout,
                 )
 
+        cache_len = len(cache)
         with torch.cuda.device(noise.device):
             caller = torch.cuda.current_stream()
-            if self.entry is None or self.entry.key != key:
-                if self.entry is not None and os.getenv("VIDU_GRAPH_DEBUG_KEY") == "1":
-                    old = self.entry.key
-                    diffs = [(i, a, b) for i, (a, b) in enumerate(zip(old[4], layout)) if a != b]
-                    print(f"[graph-key] old={old[:3]} new={key[:3]} spec_same={old[3] == spec} "
-                          f"layout_diffs={len(diffs)} first={diffs[:8]}", flush=True)
-                self.clear()
+            entry = self.entries.get(cache_len)
+            if entry is not None and entry.key != key:
+                if os.getenv("VIDU_GRAPH_DEBUG_KEY") == "1":
+                    old = entry.key
+                    layout_diffs = [(i, a, b) for i, (a, b) in enumerate(zip(old[4], key[4])) if a != b]
+                    print(f"[graph-key] len={cache_len} grid_same={old[0] == key[0]} len_same={old[1] == key[1]} "
+                          f"ts_same={old[2] == key[2]} spec_same={old[3] == key[3]} "
+                          f"layout_diffs={len(layout_diffs)} first={layout_diffs[:6]}", flush=True)
+                entry = None
+            if entry is None or entry.key != key:
+                # Close the capture gate so output-pipeline threads stop starting CUDA
+                # work, then drain whatever is already in flight. Capture is incompatible
+                # with any concurrent CUDA activity in the process.
+                self.capture_gate.clear()
+                try:
+                    torch.cuda.synchronize(noise.device)
+                except Exception:
+                    self.capture_gate.set()
+                    raise
                 static = []
                 input_positions = []
                 for position, tensor in enumerate(leaves):
@@ -345,34 +373,45 @@ class AvatarCudaGraphRunner:
                 elif use_external_history:
                     copy_external_history()
                 graph = torch.cuda.CUDAGraph()
+                graph_kwargs = {"stream": side, "capture_error_mode": "relaxed"}
+                if self._graph_pool is not None and os.getenv("VIDU_GRAPH_SHARE_POOL", "0") == "1":
+                    # Pool sharing is opt-in: capturing multiple graphs into one pool can
+                    # crash the capture on some driver/runtime combinations.
+                    graph_kwargs["pool"] = self._graph_pool
                 if use_external_history:
                     from engine.transformer.modules.dense import set_external_history_copy
                     previous = set_external_history_copy(True)
                     try:
-                        with torch.cuda.graph(graph, stream=side):
+                        with torch.cuda.graph(graph, **graph_kwargs):
                             video, current = self._denoise(*args)
                     finally:
                         set_external_history_copy(previous)
                 else:
-                    with torch.cuda.graph(graph, stream=side):
+                    with torch.cuda.graph(graph, **graph_kwargs):
                         video, current = self._denoise(*args)
-                self.entry = _Entry(key, graph, [static[pos] for pos in input_positions],
-                                    input_positions, video, current)
+                if self._graph_pool is None:
+                    self._graph_pool = graph.pool()
+                entry = _Entry(key, graph, [static[pos] for pos in input_positions],
+                               input_positions, video, current)
+                self.entries[cache_len] = entry
+                self.entry = entry
                 if use_external_history:
-                    self._external_history_layout = []
+                    layouts = []
                     for block in self.model.vidu_blocks:
                         packed = getattr(block.self_attention, "_packed_static_kv", None)
-                        self._external_history_layout.append(
+                        layouts.append(
                             None if packed is None else (packed.get("reference_tokens", 0), packed.get("history_tokens"))
                         )
+                    self._external_history_layouts[cache_len] = layouts
+                    self._external_history_layout = layouts
                 self.stats["captures"] += 1
+                self.capture_gate.set()  # Capture done; output pipeline may resume.
             else:
-                for position, dst in zip(self.entry.input_positions, self.entry.inputs, strict=True):
+                for position, dst in zip(entry.input_positions, entry.inputs, strict=True):
                     dst.copy_(leaves[position])
 
             if use_external_history:
                 copy_external_history()
-            entry = self.entry
             entry.graph.replay()  # Capture records work. The first chunk also needs a launch.
             self.last_stream = caller
             self.stats["replays"] += 1
