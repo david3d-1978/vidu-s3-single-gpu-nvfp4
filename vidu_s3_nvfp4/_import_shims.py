@@ -27,8 +27,12 @@ def install_flash_attn_stub() -> None:
             "The quantized sage-attention path does not use flash_attn."
         )
 
+    import importlib.machinery
+
     module = types.ModuleType("flash_attn")
     module.flash_attn_func = _missing
     module.flash_attn_varlen_func = _missing
     module.__vidu_stub__ = True
+    module.__spec__ = importlib.machinery.ModuleSpec("flash_attn", loader=None)
+    module.__path__ = []
     sys.modules["flash_attn"] = module
