@@ -128,7 +128,7 @@ def inventory(source, repo):
     return files
 
 
-def plan_files(repo, files, *, skip_refiner=False, include_editing=False):
+def plan_files(repo, files, *, skip_refiner=False, include_editing=False, slim=False):
     # Map local relative names to individual pinned objects. Never request a full snapshot.
     selected = {}
     t5_weights = None
@@ -140,16 +140,17 @@ def plan_files(repo, files, *, skip_refiner=False, include_editing=False):
                 directories.append(EDITING_REFINER)
         for directory in directories:
             names = ["config.json", "export_manifest.json"]
-            index = files.get(str(directory / INDEX))
-            if index is None:
-                names.append(SINGLE)
-            else:
-                names.extend(sorted(set(weight_map(index.json()).values())))
-                names.append(INDEX)  # Publish the index after all its shards.
+            if not slim:
+                index = files.get((directory / INDEX).as_posix())
+                if index is None:
+                    names.append(SINGLE)
+                else:
+                    names.extend(sorted(set(weight_map(index.json()).values())))
+                    names.append(INDEX)  # Publish the index after all its shards.
             for name in names:
-                selected[directory / name] = files[str(directory / name)]
+                selected[directory / name] = files[(directory / name).as_posix()]
         for path in (LIGHT, DAC / "config.json", DAC / SINGLE):
-            selected[path] = files[str(path)]
+            selected[path] = files[path.as_posix()]
     elif repo.startswith("Wan-AI/"):
         selected[WAN] = files[WAN.name]
     elif repo.startswith("facebook/"):
@@ -260,6 +261,8 @@ def arguments(argv=None):
     parser.add_argument("--skip-refiner", action="store_true", help="Omit refiner exports")
     parser.add_argument("--include-editing", action="store_true", help="Also fetch Editing Mini and its refiner")
     parser.add_argument("--skip-t5", action="store_true", help="Reuse an existing local T5Gemma encoder")
+    parser.add_argument("--slim", action="store_true",
+                        help="Download only support weights and diffusion metadata for use with loccraft slim weights")
     parser.add_argument("--dry-run", action="store_true", help="List files and sizes using remote metadata only")
     args = parser.parse_args(argv)
     args.model_root = (args.model_root or args.root / "models").expanduser().resolve()
@@ -269,15 +272,17 @@ def arguments(argv=None):
 def main():
     args = arguments()
     root = args.model_root
-    repos = ["GensPI/Vidu-S3", "Wan-AI/Wan2.2-TI2V-5B", "facebook/wav2vec2-base-960h"]
-    if not args.skip_t5:
+    repos = ["GensPI/Vidu-S3", "facebook/wav2vec2-base-960h"]
+    if not args.slim:
+        repos.insert(1, "Wan-AI/Wan2.2-TI2V-5B")
+    if not args.skip_t5 and not args.slim:
         repos.append("google/t5gemma-9b-9b-prefixlm-it")
     total = 0
     with nullcontext() if args.dry_run else locked_root(root):
         for repo in repos:
             log(f"{repo} via {args.source}")
             selected, mapping = plan_files(repo, inventory(args.source, repo), skip_refiner=args.skip_refiner,
-                                           include_editing=args.include_editing)
+                                           include_editing=args.include_editing, slim=args.slim)
             materialize(root, selected, mapping, args.dry_run)
             size = sum(f.size for f in selected.values())
             total += size
