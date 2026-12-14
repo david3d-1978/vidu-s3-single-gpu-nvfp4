@@ -196,7 +196,9 @@ def check_models(root, skip_refiner, *, check_transformer_shards=True, task="ava
 
     audio_files = (DAC / "config.json", DAC / SINGLE, *(WAV2VEC / n for n in WAV2VEC_FILES)) if task == "avatar" else ()
     wan_path = wan_checkpoint(root)
-    paths = [wan_path, root / LIGHT, root / TEXT / "config.json"]
+    paths = [wan_path, root / LIGHT]
+    if t5gemma_int4_path() is None:
+        paths.append(root / TEXT / "config.json")
     paths.extend(root / name for name in audio_files)
     for path in paths:
         if not path.is_file() or path.stat().st_size == 0:
