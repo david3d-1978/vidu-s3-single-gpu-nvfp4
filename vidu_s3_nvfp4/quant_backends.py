@@ -721,6 +721,13 @@ def load_or_convert_backbone(checkpoint_dir: Path, *, backend: str, device: str 
                              cache_dir: Path | None = None, load_cache: bool = True,
                              save_cache: bool = False, **kwargs) -> tuple[nn.Module, dict]:
     """Load Mini, optionally restoring or publishing its locally converted weights."""
+    if backend == "nvfp4" and os.getenv("VIDU_S3_LOCRAFT_BACKBONE"):
+        start = time.perf_counter()
+        from .loccraft import load_loccraft_backbone
+        model = load_loccraft_backbone(checkpoint_dir, device=device, task=task, timesteps=timesteps, **kwargs)
+        return model, dict(cache_hit=True, cache_saved=False, cache_path=os.environ["VIDU_S3_LOCRAFT_BACKBONE"],
+                           load_ms=_elapsed_ms(start, torch.device(device)), convert_ms=0.0, cache_save_ms=0.0,
+                           direct_format="loccraft")
     return _load_dense("backbone", checkpoint_dir, backend, device, task, timesteps, cache_dir,
                        load_cache, save_cache, kwargs)
 
@@ -729,5 +736,12 @@ def load_or_convert_refiner(checkpoint_dir: Path, *, backend: str, device: str |
                             task: str = "avatar", cache_dir: Path | None = None, load_cache: bool = True,
                             save_cache: bool = False, **kwargs) -> tuple[nn.Module, dict]:
     """Load the dense Refiner with its own folded buffers and independent cache identity."""
+    if backend == "nvfp4" and os.getenv("VIDU_S3_LOCRAFT_REFINER"):
+        start = time.perf_counter()
+        from .loccraft import load_loccraft_refiner
+        model = load_loccraft_refiner(checkpoint_dir, device=device, task=task, **kwargs)
+        return model, dict(cache_hit=True, cache_saved=False, cache_path=os.environ["VIDU_S3_LOCRAFT_REFINER"],
+                           load_ms=_elapsed_ms(start, torch.device(device)), convert_ms=0.0, cache_save_ms=0.0,
+                           direct_format="loccraft")
     return _load_dense("refiner", checkpoint_dir, backend, device, task, None, cache_dir,
                        load_cache, save_cache, kwargs)

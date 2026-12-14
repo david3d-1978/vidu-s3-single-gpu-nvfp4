@@ -36,6 +36,7 @@ class AvatarCudaGraphRunner:
         self._graph_pool = None
         self._external_history_layouts: dict = {}
         self.last_stream: torch.cuda.Stream | None = None
+        self.enabled = True
         self.stats = {"captures": 0, "replays": 0, "caption_cache_hits": 0, "caption_cache_misses": 0,
                       "reference_cache_hits": 0, "reference_cache_misses": 0, "caption_precompute_hits": 0}
         self._caption_lock = threading.Lock()
@@ -104,7 +105,8 @@ class AvatarCudaGraphRunner:
         self._external_history_layouts = {}
 
     def release(self):
-        self.clear()
+        if os.getenv("VIDU_GRAPH_KEEP_ON_RELEASE") != "1":
+            self.clear()
         if self._caption_executor is not None:
             self._caption_executor.shutdown(wait=True)
             self._caption_executor = None
@@ -114,6 +116,8 @@ class AvatarCudaGraphRunner:
     @torch.autocast("cuda", enabled=False)
     def infer(self, request):
         model = self.model
+        if not self.enabled:
+            return self.original_infer()(request)
         if request.mode == "prefill" and os.getenv("VIDU_GRAPH_REUSE_ACROSS_PREFILL") != "1":
             self.clear()
         # Full-cache decode always uses the graph path (unchanged stable behavior).
@@ -427,4 +431,16 @@ def enable_avatar_cuda_graph(model) -> AvatarCudaGraphRunner:
         runner = AvatarCudaGraphRunner(model)
         model.avatar_cuda_graph_runner = runner
         model.infer, model.release = runner.infer, runner.release
+    return runner
+
+
+def configure_avatar_cuda_graph(model, enabled):
+    runner = getattr(model, "avatar_cuda_graph_runner", None)
+    if not enabled:
+        if runner is not None:
+            runner.enabled = False
+            runner.clear()
+        return None
+    runner = enable_avatar_cuda_graph(model)
+    runner.enabled = True
     return runner
